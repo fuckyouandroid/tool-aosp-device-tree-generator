@@ -4,64 +4,162 @@ on:
   workflow_dispatch:
     inputs:
       DEVICE_IMG:
-        description: 'Direct download link for the firmware dump'
+        description: 'Direct download link for the firmware dump (zip, payload.bin OTA, tar, ozip, kdz, super.img, etc.)'
         required: true
+      NO_PROPRIETARY_FILES:
+        description: 'Skip proprietary-files.txt / extract-files.py generation'
+        required: false
+        type: boolean
+        default: false
 
 jobs:
   build:
     name: Generate and Release Tree
     runs-on: ubuntu-latest
+    timeout-minutes: 350
     permissions:
       contents: write # Permiso necesario para crear la Release automáticamente
 
     steps:
-    - name: Checkout
-      uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
 
-    - name: Install dependencies 
-      run: |
-        pip3 install aospdtgen 
-        sudo apt-get update
-        sudo apt-get install -y cpio aria2 unzip file
-    
-    - name: Fast Download Firmware (aria2c)
-      run: |
-        # Descarga acelerada con 16 conexiones (estilo FDM)
-        aria2c -x 16 -s 16 "${{ github.event.inputs.DEVICE_IMG }}" -o firmware_download
-        
-        # Detectar tipo de archivo y extraer
-        mkdir -p dump_dir
-        if file firmware_download | grep -qE "Zip archive|Tar archive"; then
-            echo "Extracting archive..."
-            unzip -q firmware_download -d dump_dir || tar -xf firmware_download -C dump_dir
-        else
-            mv firmware_download dump_dir/
-        fi
-        
-    - name: Generate AOSP Device tree
-      run: |
-        python3 -m aospdtgen ./dump_dir -o ./output
-        
-    - name: Get Device Info and Zip
-      run: |
-        cd ./output/*/
-        MANUFACTURER=${PWD##*/}
-        cd */
-        DEVICE=${PWD##*/}
-        cd ../../../
-        
-        ZIP_NAME="${MANUFACTURER}_${DEVICE}_aosp_tree.zip"
-        zip -r "$ZIP_NAME" ./output/
-        
-        echo "ZIP_NAME=$ZIP_NAME" >> $GITHUB_ENV
-        echo "MANUFACTURER=$MANUFACTURER" >> $GITHUB_ENV
-        echo "DEVICE=$DEVICE" >> $GITHUB_ENV
+      - name: Free up disk space
+        # Los dumps pesan varios GB y la extracción + el device tree pueden
+        # llegar a duplicar ese peso: sin esto el runner se queda sin espacio
+        # en dumps grandes.
+        run: |
+          echo "Antes:"; df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL "$AGENT_TOOLSDIRECTORY" \
+            /usr/local/.ghcup /usr/local/share/boost /opt/az 2>/dev/null || true
+          sudo docker image prune --all --force 2>/dev/null || true
+          echo "Después:"; df -h /
 
-    - name: Publish to Releases
-      uses: softprops/action-gh-release@v2
-      with:
-        files: ${{ env.ZIP_NAME }}
-        name: AOSP Tree - ${{ env.MANUFACTURER }} ${{ env.DEVICE }}
-        tag_name: build-${{ github.run_id }}
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            aria2 7zip erofs-utils cpio rename gawk brotli lz4 zip unzip \
+            file git python3-pip
+
+          # aospdtgen y sus dependencias (sebaubuntu_libs, GitPython, etc.)
+          pip3 install aospdtgen
+
+      - name: Clone Firmware_extractor
+        # Este es el mismo extractor que usa dumpyara: reconoce payload.bin
+        # (OTA A/B), super.img (particiones dinámicas), sparse images, ozip,
+        # kdz, tar, rar, QFIL, sistema A-only (.dat.br), etc. Es lo que
+        # realmente convierte "cualquier firmware" en imágenes .img planas
+        # por partición, que es lo que le faltaba al workflow original.
+        run: |
+          git clone -q --depth=1 --recurse-submodules \
+            https://github.com/AndroidDumps/Firmware_extractor "$HOME/Firmware_extractor"
+
+      - name: Fast download firmware (aria2, 16 connections)
+        run: |
+          aria2c -x16 -s16 -j1 \
+            --max-tries=5 --retry-wait=5 --continue=true \
+            -d "${{ github.workspace }}" -o firmware_download \
+            "${{ github.event.inputs.DEVICE_IMG }}"
+
+      - name: Extract firmware to raw partition images
+        run: |
+          mkdir -p dump_dir
+          bash "$HOME/Firmware_extractor/extractor.sh" \
+            "${{ github.workspace }}/firmware_download" \
+            "${{ github.workspace }}/dump_dir"
+
+          echo "---- Imágenes obtenidas ----"
+          ls -la dump_dir
+
+      - name: Unpack partition images into directory trees
+        # aospdtgen (a través de sebaubuntu_libs) no lee archivos .img: espera
+        # carpetas ya extraídas (system/, vendor/, product/, etc. con su
+        # build.prop adentro). Esto es lo que causaba el AssertionError -
+        # "assert PartitionModel.SYSTEM in self.partitions" - el dump nunca
+        # llegaba a tener una carpeta system/ real.
+        #
+        # boot/vendor_boot/dtbo/init_boot/recovery se dejan como .img: esos
+        # los desempaqueta aospdtgen internamente (vía AIK).
+        run: |
+          cd dump_dir
+
+          FS_PARTITIONS=(system systemex system_ext system_other vendor cust odm odm_ext oem \
+            factory product modem xrom oppo_product opproduct reserve india my_preload my_odm \
+            my_stock my_operator my_country my_product my_company my_engineering my_heytap \
+            my_custom my_manifest my_carrier my_region my_bigball my_version special_preload \
+            vendor_dlkm odm_dlkm system_dlkm mi_ext product_h preas preavs preload)
+
+          for p in "${FS_PARTITIONS[@]}"; do
+            img="${p}.img"
+            [[ -f "$img" ]] || continue
+
+            echo "==> Extrayendo ${img}"
+            mkdir -p "$p"
+            if fsck.erofs --extract="$p" "$img" > /dev/null 2>&1; then
+              rm -f "$img"
+            elif 7z x "$img" -y -o"$p" > /dev/null 2>&1; then
+              rm -f "$img"
+            else
+              echo "::warning::No se pudo desempaquetar ${img} (¿filesystem desconocido?)"
+              rmdir --ignore-fail-on-non-empty "$p" 2>/dev/null || true
+            fi
+          done
+
+          echo "---- Contenido final de dump_dir ----"
+          ls -la
+
+          if [[ ! -d system && ! -d system/system ]]; then
+            echo "::error::No se encontró (ni se pudo extraer) una partición 'system' en este firmware."
+            echo "Revisá que el link sea un dump/OTA de Android soportado por Firmware_extractor."
+            exit 1
+          fi
+
+      - name: Generate AOSP Device tree
+        run: |
+          EXTRA_ARGS=""
+          if [[ "${{ github.event.inputs.NO_PROPRIETARY_FILES }}" == "true" ]]; then
+            EXTRA_ARGS="--no-proprietary-files"
+          fi
+
+          python3 -m aospdtgen ./dump_dir -o ./output $EXTRA_ARGS
+
+      - name: Get Device Info and Zip
+        run: |
+          # aospdtgen escribe todo (Android.mk, BoardConfig.mk, README.md, etc.)
+          # plano dentro de -o, sin subcarpetas de manufacturer/codename, así
+          # que sacamos esos datos del propio README que genera:
+          # "# Android device tree for <brand> <model> (<codename>)"
+          README_LINE=$(head -n1 ./output/README.md)
+
+          if [[ "$README_LINE" =~ ^#\ Android\ device\ tree\ for\ ([^\ ]+)\ (.+)\ \(([^\)]+)\)$ ]]; then
+            BRAND="${BASH_REMATCH[1]}"
+            MODEL="${BASH_REMATCH[2]}"
+            CODENAME="${BASH_REMATCH[3]}"
+          else
+            BRAND="unknown"
+            MODEL="device"
+            CODENAME="unknown"
+          fi
+
+          echo "Detectado: ${BRAND} ${MODEL} (${CODENAME})"
+
+          ZIP_NAME="${BRAND}_${CODENAME}_aosp_tree.zip"
+          zip -r -q "$ZIP_NAME" ./output/
+
+          {
+            echo "ZIP_NAME=$ZIP_NAME"
+            echo "BRAND=$BRAND"
+            echo "MODEL=$MODEL"
+            echo "CODENAME=$CODENAME"
+          } >> "$GITHUB_ENV"
+
+      - name: Publish to Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ env.ZIP_NAME }}
+          name: AOSP Tree - ${{ env.BRAND }} ${{ env.MODEL }} (${{ env.CODENAME }})
+          tag_name: build-${{ github.run_id }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
