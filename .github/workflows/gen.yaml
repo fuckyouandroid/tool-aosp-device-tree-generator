@@ -11,6 +11,9 @@ on:
         required: false
         type: boolean
         default: false
+      EXTRA_IMAGES:
+        description: 'Opcional: URLs directas (separadas por espacio o salto de línea) a imágenes que falten en el firmware principal, ej. un boot.img sacado de otro lado. El nombre de archivo de cada URL define la partición (boot.img -> boot).'
+        required: false
 
 jobs:
   build:
@@ -73,6 +76,20 @@ jobs:
           echo "---- Imágenes obtenidas ----"
           ls -la dump_dir
 
+      - name: Download extra/missing partition images (optional)
+        # Algunos paquetes de firmware (sobre todo de Motorola) no traen
+        # boot.img / init_boot.img sueltos. Si te falta alguno, pasá acá
+        # la(s) URL(s) directas y se agregan al dump antes de generar el tree.
+        if: ${{ github.event.inputs.EXTRA_IMAGES != '' }}
+        run: |
+          cd dump_dir
+          while read -r url; do
+            [[ -z "$url" ]] && continue
+            fname="$(basename "${url%%\?*}")"
+            echo "==> Descargando extra: ${fname}"
+            aria2c -x16 -s16 --max-tries=5 --retry-wait=5 -o "$fname" "$url"
+          done <<< "${{ github.event.inputs.EXTRA_IMAGES }}"
+
       - name: Unpack partition images into directory trees
         # aospdtgen (a través de sebaubuntu_libs) no lee archivos .img: espera
         # carpetas ya extraídas (system/, vendor/, product/, etc. con su
@@ -113,6 +130,16 @@ jobs:
           if [[ ! -d system && ! -d system/system ]]; then
             echo "::error::No se encontró (ni se pudo extraer) una partición 'system' en este firmware."
             echo "Revisá que el link sea un dump/OTA de Android soportado por Firmware_extractor."
+            exit 1
+          fi
+
+          # aospdtgen requiere sí o sí un boot.img crudo (kernel, cmdline,
+          # ramdisk, etc.) para armar el BoardConfig. Algunos paquetes de
+          # firmware (comunes en Motorola) no lo incluyen sí solos: si te
+          # pasa esto, pasá la URL del boot.img con el input EXTRA_IMAGES.
+          if [[ ! -f boot.img ]]; then
+            echo "::error::No se encontró boot.img en el dump. aospdtgen no puede generar el tree sin él."
+            echo "Si tu firmware no lo trae, volvé a correr el workflow pasando su URL en el input 'EXTRA_IMAGES'."
             exit 1
           fi
 
