@@ -4,108 +4,64 @@ on:
   workflow_dispatch:
     inputs:
       DEVICE_IMG:
-        description: 'Download link (supports Free Download Manager / direct links)'
+        description: 'Direct download link for the firmware dump'
         required: true
-        default: 'https://example.com/path/to/firmware_dump.zip'
-      DEVICE_BRANCH:
-        description: 'your device branch name (Optional)'
-        required: true
-        default: 'lineage-20'
-      GITHUB_TOKEN:
-        description: 'your github Access token (Optional)'
-        required: true
-        default: 'XXXXXXXXXXXXXXXXXXXXXXXXXX'
-      EMPTY_REPO:
-        description: 'your empty repo name on github (Optional)'
-        required: true
-        default: 'android_device_samsung_a05s.git'
-      COMMIT_MESSAGE:
-        description: 'your commit message (Optional)'
-        required: true
-        default: 'AOSP device tree'
-      PUSH_GITHUB:
-        description: 'Push to GitHub Repository.'
-        type: boolean
-        required: true
-        default: false
-      RELEASE_FILE:
-        description: 'Upload file to GitHub Release too.'
-        type: boolean
-        required: true
-        default: true
 
 jobs:
   build:
-    name: Device Tree Generator by ${{ github.actor }}
+    name: Generate and Release Tree
     runs-on: ubuntu-latest
-    if: github.event.repository.owner.id == github.event.sender.id
-    env:
-      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     permissions:
-      contents: write
+      contents: write # Permiso necesario para crear la Release automáticamente
+
     steps:
     - name: Checkout
-      uses: actions/checkout@v3
+      uses: actions/checkout@v4
 
-    - name: Getting tools ready 
+    - name: Install dependencies 
       run: |
         pip3 install aospdtgen 
-        sudo apt-get install -y cpio aria2 unzip
+        sudo apt-get update
+        sudo apt-get install -y cpio aria2 unzip file
     
-    - name: Downloading firmware dump via Free Download Manager style downloader (aria2c)
+    - name: Fast Download Firmware (aria2c)
       run: |
-        # aria2c provides multi-connection downloading similar to FDM
+        # Descarga acelerada con 16 conexiones (estilo FDM)
         aria2c -x 16 -s 16 "${{ github.event.inputs.DEVICE_IMG }}" -o firmware_download
         
-        # Check file type and extract/organize for aospdtgen
+        # Detectar tipo de archivo y extraer
         mkdir -p dump_dir
         if file firmware_download | grep -qE "Zip archive|Tar archive"; then
             echo "Extracting archive..."
             unzip -q firmware_download -d dump_dir || tar -xf firmware_download -C dump_dir
         else
-            # If it's a raw folder structure or single image dump
             mv firmware_download dump_dir/
-        }
+        fi
         
-    - name: Generating AOSP Device tree
+    - name: Generate AOSP Device tree
       run: |
         python3 -m aospdtgen ./dump_dir -o ./output
         
-    - name: Set Build Date 
-      run: |
-        echo "BUILD_DATE=$(date +%Y%m%d)" >> $GITHUB_ENV
-
-    - name: getting device information 
+    - name: Get Device Info and Zip
       run: |
         cd ./output/*/
-        echo "DEVICE_MANUFACTURER=${PWD##*/}" >> $GITHUB_ENV
+        MANUFACTURER=${PWD##*/}
         cd */
-        echo "DEVICE_ID=${PWD##*/}" >> $GITHUB_ENV
+        DEVICE=${PWD##*/}
+        cd ../../../
+        
+        ZIP_NAME="${MANUFACTURER}_${DEVICE}_aosp_tree.zip"
+        zip -r "$ZIP_NAME" ./output/
+        
+        echo "ZIP_NAME=$ZIP_NAME" >> $GITHUB_ENV
+        echo "MANUFACTURER=$MANUFACTURER" >> $GITHUB_ENV
+        echo "DEVICE=$DEVICE" >> $GITHUB_ENV
 
-    - name: Add to Zip
-      run: |
-          zip -r ${{ env.DEVICE_MANUFACTURER }}_${{ env.DEVICE_ID }}_aosp_tree.zip ./output/
-          
-    - name: Release
-      if: github.event.inputs.RELEASE_FILE == 'true'
-      uses: softprops/action-gh-release@v1
+    - name: Publish to Releases
+      uses: softprops/action-gh-release@v2
       with:
-        files: |
-          ${{ env.DEVICE_MANUFACTURER }}_${{ env.DEVICE_ID }}_aosp_tree.zip
-        name: ${{ env.DEVICE_MANUFACTURER }} ${{ env.DEVICE_ID }} AOSP device tree // ${{ env.BUILD_DATE }}
-        tag_name: ${{ github.run_id }}
-        body: |
-
-    - name: Push to GitHub
-      if: github.event.inputs.PUSH_GITHUB == 'true'
-      run: |
-          git config --global user.email "kinguser981@gmail.com"
-          git config --global user.name "Samuel Kendall"
-          cd ./output/*/*/
-          git init
-          git add *
-          git commit -m "${{ github.event.inputs.COMMIT_MESSAGE }}"
-          git branch -M ${{ github.event.inputs.DEVICE_BRANCH }}
-          git remote add origin git@github.com:${{ github.actor }}/${{ github.event.inputs.EMPTY_REPO }}
-          git remote set-url origin https://${{ github.actor }}:${{ github.event.inputs.GITHUB_TOKEN }}@github.com/${{ github.actor }}/${{ github.event.inputs.EMPTY_REPO }}
-          git push -u origin ${{ github.event.inputs.DEVICE_BRANCH }}
+        files: ${{ env.ZIP_NAME }}
+        name: AOSP Tree - ${{ env.MANUFACTURER }} ${{ env.DEVICE }}
+        tag_name: build-${{ github.run_id }}
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
